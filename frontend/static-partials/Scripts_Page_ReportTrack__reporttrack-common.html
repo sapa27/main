@@ -350,6 +350,11 @@
           label = byId("report-grouping-label");
         if (!sel) return Promise.resolve([]);
         function setOptions(values, loading) {
+          if (!loading && type === "status") {
+            values = ["เรื่องเข้าใหม่"].concat(values.filter(function (value) {
+              return statusTextValue(value) !== "เรื่องเข้าใหม่";
+            }));
+          }
           sel.textContent = "";
           var first = document.createElement("option");
           ((first.value = ""),
@@ -361,6 +366,7 @@
                 (opt.textContent = String(v || "")),
                 sel.appendChild(opt));
             }));
+          return values;
         }
         if ("all" === type)
           return (
@@ -387,7 +393,7 @@
           })
             .then(function (res) {
               var opts = optionRowsFor(type, res);
-              return (setOptions(opts, !1), opts);
+              return setOptions(opts, !1);
             })
             .catch(function () {
               var opts = [];
@@ -404,8 +410,7 @@
                             : c.status;
                   (v = clean(v)) && opts.indexOf(v) < 0 && opts.push(v);
                 }),
-                setOptions(opts, !1),
-                opts
+                setOptions(opts, !1)
               );
             })
         );
