@@ -780,6 +780,11 @@
           requestSeq: 0,
           renderedRequestSeq: 0,
         };
+      function trackSearchKey(value) {
+        return clean(value).replace(/[๐-๙]/g, function (digit) {
+          return String(digit.charCodeAt(0) - 3664);
+        }).toLowerCase();
+      }
       function applyTrackData_(data) {
         data = data && "object" == typeof data ? data : {};
         var rows = rowsFrom(data);
@@ -867,6 +872,11 @@
           requestedPage = trackState.page,
           tbody = byId("track-tbody"),
           trackPayload;
+        var caseNumber = trackSearchKey((byId("track-filter-case-number") || {}).value || ""),
+          agency = trackSearchKey((byId("track-filter-agency") || {}).value || ""),
+          hasSearch = !!(caseNumber || agency);
+        if (hasSearch || trackState.hasSearch) requestedPage = trackState.page = 1;
+        trackState.hasSearch = hasSearch;
         trackState.requestSeq = requestSeq;
         trackPayload = {
             filterType: requestedFilter,
@@ -885,6 +895,10 @@
             requestSeq: requestSeq,
             source: options.source || (options.forceFresh === !0 || options.forceRefresh === !0 ? "track-page-filter-force-fresh-r9" : "track-page-status-filter-cache-first-current"),
           };
+        if (hasSearch) Object.assign(trackPayload, {
+          limit: 5000, pageSize: 5000, maxRows: 5000,
+          noPage: !0, fullList: !0, serverPaged: !1
+        });
         return (
           tbody &&
             (tbody.setAttribute("aria-busy", "true"),
@@ -931,6 +945,18 @@
             .then(function (data) {
               if (requestSeq !== trackState.requestSeq) throw { stale: !0 };
               trackState.renderedRequestSeq = requestSeq;
+              if (hasSearch) {
+                var fullRows = rowsFrom(data);
+                if (Number(data.totalRecords || data.total || 0) > fullRows.length)
+                  throw new Error("ข้อมูลติดตามหนังสือไม่ครบ จึงไม่สามารถกรองได้");
+                var matches = fullRows.filter(function (row) {
+                  var dto = normalizeTrack(row, 0);
+                  return (!caseNumber || trackSearchKey(dto.caseNum) === caseNumber) &&
+                    (!agency || trackSearchKey(dto.agency).indexOf(agency) !== -1);
+                });
+                data = { rows: matches, page: 1, limit: trackState.pageSize,
+                  serverPaged: !1, filterType: requestedFilter };
+              }
               return applyTrackData_(data);
             })
             .catch(function (err) {
@@ -986,6 +1012,7 @@
             "track-pagination",
             page,
           );
+          if (trackState.hasSearch) return renderTrack();
           return root.loadTrackData(
             trackState.filter || "all",
             trackState.page,
@@ -5738,7 +5765,7 @@
     function exportTrackCsv() {
       var rows = trackState.rows;
       if (!rows.length)
-        return root.loadTrackData(trackState.filter, 1).then(exportTrackCsv);
+        return notify("ไม่พบข้อมูล", "ไม่พบข้อมูลติดตามหนังสือสำหรับส่งออก", "warning");
       if (
         !(root.XLSX && root.XLSX.utils && root.XLSX.writeFile) &&
         __appIsFn(root.ensureXlsxAssets) &&
