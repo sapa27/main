@@ -1333,6 +1333,11 @@ html[data-user-role="viewer"] #p-dash [data-dashboard-viewer-hidden="tracking"]{
 <button type="button" class="btn btn-secondary shadow-sm app-btn-nowrap"data-action="printTrack"><i class="fas fa-print me-2"></i>พิมพ์</button>
 </div>
 </div>
+<div class="no-print d-flex flex-wrap align-items-end gap-2 mb-3">
+<label>ลำดับเรื่อง<input id="track-filter-case-number" class="form-control form-control-sm" type="search" placeholder="เช่น 96"></label>
+<label>หน่วยงาน<input id="track-filter-agency" class="form-control form-control-sm" type="search" placeholder="พิมพ์ชื่อหน่วยงาน"></label>
+<button type="button" class="btn btn-primary btn-sm" data-action="loadTrackData">กรองข้อมูล</button>
+</div>
 <div class="print-header-show text-center mb-4"id="track-print-header"style="display:none;">
 <h2 class="app-section-heading fw-bold mt-2"id="track-print-title">รายงานการติดตามหนังสือ (ทั้งหมด)</h2>
 <h5 class="fw-bold"data-app-print-standard="fullOrganization">คณะกรรมาธิการการป้องกันและปราบปรามการทุจริตประพฤติมิชอบ สภาผู้แทนราษฎร</h5>
