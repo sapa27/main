@@ -46,7 +46,8 @@ return storeGet("auth.token","")||storeGet("token","")||root.__authToken||""
 },csrfToken=Utils.csrfToken||function(){
 return storeGet("auth.csrfToken","")||storeGet("csrfToken","")||root.__csrfToken||""
 },apiCall=function(method,payload){
-return Utils.apiRunner(method,Object.assign({},payload||{}),"Scripts_Page_Petitioner",2e4)
+var timeout=method==="apiSavePetitioner"?Number((root.APP_RUNTIME_CONFIG||{}).WRITE_REQUEST_TIMEOUT_MS)||12e4:2e4;
+return Utils.apiRunner(method,Object.assign({},payload||{}),"Scripts_Page_Petitioner",timeout)
 },appSwalFire=function(){
 return root.AppUi&&__appIsFn(root.AppUi.fire)?root.AppUi.fire.apply(root.AppUi,arguments):root.appSwalFire?root.appSwalFire.apply(root,arguments):Promise.resolve({
 isConfirmed:!1
@@ -81,19 +82,12 @@ if(tbody){clearDomNode(tbody);var tr=document.createElement("tr"),td=document.cr
 return warn("petitioner.load.serverPaged",err),[]
 }).finally(function(){requestSeq===window.__petitionerLoadSeq&&(window.__petitionerLoadPromise=null,window.__petitionerLoadKey="")}),window.__petitionerLoadPromise
 },root.AppRuntime.exportGlobal("renderPetitionerList",__petitionerRenderListImpl,"PetitionerPage.render"),window.openPetModal=window.openPetModal||function(options){
-options=options&&"object"==typeof options?options:{};
-return!!root.Swal&&petitionerPrompt("เพิ่มข้อมูลผู้ร้องเรียน",{
-}).then(function(res){
-if(!res.isConfirmed||!res.value)return!1;
-return apiSavePetitionerRecord(res.value,{onSaved:options.onSaved,source:text(options.source||"")})
-})
+return!!root.Swal&&petitionerPrompt("เพิ่มข้อมูลผู้ร้องเรียน",{},options)
 },window.editPetModal=function(petId){
 var rec=findPetitionerRecord(petId=petActionId(petId)||text(petId||""));
 return!rec&&petId&&root.loadPetitioners?root.loadPetitioners(!1).then(function(){
 return window.editPetModal(petId)
-}):!(!rec||!root.Swal)&&petitionerPrompt("แก้ไขข้อมูลผู้ร้องเรียน",rec).then(function(res){
-return!(!res.isConfirmed||!res.value)&&apiSavePetitionerRecord(res.value)
-})
+}):!!(rec&&root.Swal)&&petitionerPrompt("แก้ไขข้อมูลผู้ร้องเรียน",rec)
 },window.deletePetitioner=window.deletePetitioner||function(petId){
 return!!root.Swal&&appSwalFire({
 title:"ยืนยันการลบ?",icon:"warning",showCancelButton:!0,confirmButtonText:"ลบ",cancelButtonText:"ยกเลิก",confirmButtonColor:"#d33"
@@ -360,12 +354,13 @@ parsed=Utils.parseThaiAddress?Utils.parseThaiAddress(previousAddress):(root.AppC
 catch(_parseErr){
 warn("petitioner.address.parse",_parseErr)
 }
-var directLine=firstValue(map,["addressLine","line1","homeAddress","location","สถานที่","บ้านเลขที่ / ถนน / หมู่บ้าน","บ้านเลขที่ถนนหมู่บ้าน"]);
+var explicitLine=firstValue(map,["addressLine","line1","homeAddress"]);
+var directLine=explicitLine||firstValue(map,["location","สถานที่","บ้านเลขที่ / ถนน / หมู่บ้าน","บ้านเลขที่ถนนหมู่บ้าน"]);
 var directSubDistrict=firstValue(map,["subDistrict","subdistrict","tambon","ตำบล","ตำบล/แขวง","แขวง"]);
 var directDistrict=firstValue(map,["district","amphoe","amphur","อำเภอ","อำเภอ/เขต","เขต"]);
 var directProvince=firstValue(map,["province","จังหวัด"]);
 var directPostalCode=firstValue(map,["postalCode","postcode","postCode","zipCode","zip","รหัสไปรษณีย์","รหัสไปรษณี","รหัสไปรษณีย"]);
-if(directLine&&previousAddress&&directLine===previousAddress&&!directSubDistrict&&!directDistrict&&!directPostalCode)directLine="";
+if(!explicitLine&&directLine&&previousAddress&&directLine===previousAddress&&!directSubDistrict&&!directDistrict&&!directPostalCode)directLine="";
 var out={
 addressLine:directLine||parsed.addressLine||"",subDistrict:directSubDistrict||parsed.subDistrict||"",district:directDistrict||parsed.district||"",province:directProvince||parsed.province||"",postalCode:directPostalCode||parsed.postalCode||""
 };
@@ -387,9 +382,26 @@ petId:text(map.petId||map.id||"").trim(),name:text(map.name||"").trim(),phone:fo
 return out
 }
 function unwrapPetitionerSaveResponse(res){
-var cur=res&&void 0!==res.data?res.data:res;
-return cur&&void 0!==cur.data&&(cur=cur.data),cur&&"object"==typeof cur?cur:{
+var cur=res,saved=null,requestId="";
+for(var depth=0;depth<4&&cur&&typeof cur==="object";depth++){
+requestId=cur.requestId||requestId;
+if(cur.ok===false||cur.success===false){
+var rejection=new Error(cur.msg||cur.message||"บันทึกข้อมูลผู้ร้องเรียนไม่สำเร็จ");
+rejection.code=cur.errorCode||cur.code||"PETITIONER_SAVE_REJECTED";
+rejection.requestId=requestId;
+throw rejection
 }
+if(text(cur.petId||cur.id||"").trim())saved=cur;
+cur=cur.data
+}
+if(saved)return saved;
+throw petitionerUnconfirmedSave(requestId)
+}
+function petitionerUnconfirmedSave(requestId){
+var error=new Error("ระบบยังไม่ยืนยันรหัสรายการที่บันทึก");
+error.code="PETITIONER_SAVE_UNCONFIRMED";
+error.requestId=requestId||"";
+return error
 }
 function upsertPetitionerLocalRow(row){
 (row=canonicalPetitionerAddress(row||{
@@ -419,35 +431,38 @@ warn("petitioner.save.selectorSet",_selectorSetErr)
 }
 return rows
 }
-function apiSavePetitionerRecord(payload,options){
-options=options&&"object"==typeof options?options:{};
+function apiSavePetitionerRecord(payload){
 var savePayload=petitionerPayload(payload);savePayload.actionMethod="apiSavePetitioner",savePayload.forceFresh=!0,savePayload.noCache=!0,savePayload.bypassCache=!0;
 return apiCall("apiSavePetitioner",savePayload).then(function(res){
-var envelope=res;
-for(var depth=0;depth<3&&envelope&&typeof envelope==="object";depth++){
-if(envelope.ok===false)throw new Error(envelope.msg||envelope.message||"บันทึกข้อมูลผู้ร้องเรียนไม่สำเร็จ");
-envelope=envelope.data;
+var saved=unwrapPetitionerSaveResponse(res),petId=text(saved.petId||saved.id).trim();
+if(savePayload.petId&&savePayload.petId!==petId)throw petitionerUnconfirmedSave(saved.requestId||res.requestId);
+return petitionerPayload(Object.assign({},savePayload,saved,{petId:petId}))
+})
 }
-var saved=unwrapPetitionerSaveResponse(res),savedRow;
-saved.petId&&!savePayload.petId&&(savePayload.petId=saved.petId);
-savedRow=Object.assign({},savePayload,saved||{});
-savedRow=Object.assign({},savedRow,canonicalPetitionerAddress(savedRow||{}),{phone:formatPetitionerPhone(savedRow.phone||savePayload.phone||"")});
-return Promise.resolve().then(function(){
+function finishPetitionerSave(savedRow,options){
+var postSaveError=null;
+try{
 upsertPetitionerLocalRow(savedRow);
 if(byId("pet-table-res")&&__appIsFn(root.renderPetitionerList))root.renderPetitionerList();
-if(__appIsFn(options.onSaved))try{options.onSaved(savedRow)}catch(callbackErr){warn("petitioner.save.onSaved",callbackErr,{source:text(options.source||"")})}
-var notice=!root.Swal?Promise.resolve(!0):appSwalFire("สำเร็จ","บันทึกข้อมูลผู้ร้องเรียนแล้ว","success");
-return Promise.resolve(notice).then(function(){return savedRow})
-}).catch(function(postSaveError){
-warn("petitioner.save.postSaveUi",postSaveError);
+}catch(error){postSaveError=error}
+if(__appIsFn(options.onSaved))try{options.onSaved(savedRow)}catch(error){postSaveError=postSaveError||error}
+if(postSaveError)warn("petitioner.save.postSaveUi",postSaveError,{source:text(options.source||"")});
 return Promise.resolve().then(function(){
-return root.Swal?appSwalFire("แจ้งเตือน","บันทึกข้อมูลผู้ร้องเรียนแล้ว แต่แสดงผลหลังบันทึกไม่สมบูรณ์ กรุณาโหลดข้อมูลใหม่โดยไม่กดบันทึกซ้ำ","warning"):null
+if(!root.Swal)return null;
+return postSaveError?appSwalFire("แจ้งเตือน","บันทึกข้อมูลผู้ร้องเรียนแล้ว แต่แสดงผลหลังบันทึกไม่สมบูรณ์ กรุณาโหลดข้อมูลใหม่โดยไม่กดบันทึกซ้ำ","warning"):appSwalFire("สำเร็จ","บันทึกข้อมูลผู้ร้องเรียนแล้ว","success")
 }).catch(function(noticeError){warn("petitioner.save.postSaveNotice",noticeError)}).then(function(){return savedRow})
-})
-}).catch(function(err){
-if(root.Swal)return appSwalFire("ผิดพลาด",String(err&&err.message?err.message:err),"error").then(function(){return!1});
-throw err
-})
+}
+function petitionerSaveFailure(err){
+var code=text(err&&(err.code||err.errorCode)||"").toUpperCase(),
+requestId=text(err&&(err.requestId||err.traceId)||"").trim();
+var uncertain=!code||/^(?:PETITIONER_SAVE_UNCONFIRMED|WRITE_GATEWAY_EXCEPTION)$/.test(code)||
+/(?:TIMEOUT|TIMED_OUT|NETWORK|FETCH_FAILED|HTTP_5\d\d|BAD_JSON|JSON_INVALID|CONTRACT_MISMATCH|GOOGLE_SCRIPT_RUN_FAILED|GAS_DIRECT_FAILED)/.test(code);
+var runtime=root.AppRuntime,message=uncertain
+?"ยังยืนยันผลการบันทึกไม่ได้ กรุณาตรวจรายการในฐานข้อมูลผู้ร้องเรียนก่อนเพิ่มซ้ำ"
+:runtime&&__appIsFn(runtime.publicErrorMessage)?runtime.publicErrorMessage(err,"บันทึกข้อมูลผู้ร้องเรียนไม่สำเร็จ"):"บันทึกข้อมูลผู้ร้องเรียนไม่สำเร็จ";
+if(/^[A-Z][A-Z0-9_]{2,64}$/.test(code))message+=" รหัส: "+code;
+if(/^[A-Za-z0-9_.:-]{6,128}$/.test(requestId))message+=" / คำขอ: "+requestId;
+return {uncertain:uncertain,message:message}
 }
 function normalizeRelatedText(value){
 return text(value).replace(/\s+/g," ").trim().toLowerCase()
@@ -697,19 +712,35 @@ post&&parsed.postalCode&&!post.value&&(post.value=parsed.postalCode);
 return syncPetitionerAddressPreview()
 })
 }
-function petitionerPrompt(title,record){
-record=record||{
-};
+function petitionerPrompt(title,record,options){
+record=record||{};
+options=options&&typeof options==="object"?options:{};
+var pending=null,unconfirmed="";
 return appSwalFire({
-title:title,html:petitionerFormHtml(record),showCancelButton:!0,confirmButtonText:"บันทึก",cancelButtonText:"ยกเลิก",didOpen:function(){
+title:title,html:petitionerFormHtml(record),showCancelButton:!0,confirmButtonText:"บันทึก",cancelButtonText:"ยกเลิก",
+showLoaderOnConfirm:!0,
+allowOutsideClick:function(){return !pending},
+allowEscapeKey:function(){return !pending},
+didOpen:function(){
 bindPetitionerThaiAddress(record||{
 })
 },preConfirm:function(){
-var composed=syncPetitionerAddressPreview(),payload=petitionerPayload({
-petId:record.petId||"",name:val("swal-pet-name"),phone:val("swal-pet-phone"),addressLine:composed.addressLine,subDistrict:composed.subDistrict,district:composed.district,province:composed.province,postalCode:composed.postalCode,address:composed.address
-});
-return payload.name?payload:(Swal.showValidationMessage("กรุณากรอกชื่อ-สกุล"),!1)
+if(pending)return pending;
+if(unconfirmed){root.Swal.showValidationMessage(esc(unconfirmed));return !1}
+var composed=syncPetitionerAddressPreview(),payload={
+petId:record.petId||record.id||"",name:val("swal-pet-name"),phone:val("swal-pet-phone"),addressLine:composed.addressLine,subDistrict:composed.subDistrict,district:composed.district,province:composed.province,postalCode:composed.postalCode,address:composed.address
+};
+if(!text(payload.name).trim()){root.Swal.showValidationMessage("กรุณากรอกชื่อ-สกุล");return !1}
+pending=Promise.resolve().then(function(){return apiSavePetitionerRecord(payload)}).catch(function(err){
+var failure=petitionerSaveFailure(err);
+if(failure.uncertain)unconfirmed=failure.message;
+root.Swal.showValidationMessage(esc(failure.message));
+return !1
+}).finally(function(){pending=null});
+return pending
 }
+}).then(function(res){
+return res&&res.isConfirmed&&res.value?finishPetitionerSave(res.value,options):!1
 })
 }
 function petitionerRowKey(row,idx){
