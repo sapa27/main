@@ -1920,49 +1920,115 @@ await okAsync('Tracking remark reload preserves saved text and explicit clearing
   assert.deepEqual(notices.map(({ kind }) => kind), ['warning']);
 });
 
-await okAsync('Petitioner write retains its confirmed ID and attaches to the case form', async () => {
+await okAsync('Petitioner modal attaches only confirmed saves and preserves entries on failure', async () => {
   const html = file('frontend/static-partials/Scripts_Page_Petitioner.html');
-  const saveStart = html.indexOf('function unwrapPetitionerSaveResponse(');
-  const saveEnd = html.indexOf('function normalizeRelatedText(', saveStart);
   const formStart = meetingController.indexOf('function meetingOpenAddPetitioner_()');
   const formEnd = meetingController.indexOf('function _e()', formStart);
-  for (const scenario of ['success', 'cache-failure', 'form-failure', 'api-failure']) {
-    const writes = [], alerts = [], selected = [];
-    const row = { petId: 'FIXTURE-PET', name: 'ผู้ร้องทดสอบ', phone: '0100000000' };
-    const ctx = {
-      root: { Swal: {}, renderPetitionerList() { throw new Error('table must not render on the case page'); } },
-      meetingRoot: {}, text: value => String(value ?? ''), byId: () => null,
-      __appIsFn: value => typeof value === 'function', warn() {}, __appObserve() {},
-      petitionerPayload: fixture => ({ ...fixture }), canonicalPetitionerAddress: () => ({}), formatPetitionerPhone: value => value,
-      storeGet: () => [], storeSet: () => { if (scenario === 'cache-failure') throw new Error('fixture cache'); },
-      apiCall: async (method, payload) => {
-        writes.push({ method, payload });
-        return { ok: true, data: scenario === 'api-failure' ? { ok: false, message: 'fixture API denial' } : { data: row } };
+  const fixture = { petId: 'P-FIXTURE', name: 'ผู้ร้องทดสอบ', phone: '0100000000' };
+  for (const scenario of ['success', 'cache-failure', 'form-failure', 'validation', 'timeout', 'missing-id']) {
+    const writes = [], alerts = [], selected = [], validationMessages = [];
+    const data = { 'swal-pet-name': fixture.name, 'swal-pet-phone': fixture.phone, 'swal-pet-address-line': 'ที่อยู่ทดสอบ' };
+    const cache = new Map();
+    let modal, closeModal, settleWrite;
+    const ctx = { console,
+      __appIsFn: value => typeof value === 'function', __appObserve() {},
+      document: {},
+      window: {
+        APP_RUNTIME_CONFIG: { WRITE_REQUEST_TIMEOUT_MS: 120000 },
+        AppRuntimeModules: { requirePageKit: () => kit },
+        AppUi: { fire(options, _body, kind) {
+          if (typeof options !== 'object') { alerts.push(kind); return Promise.resolve({}); }
+          modal = options;
+          return new Promise(resolve => { closeModal = resolve; });
+        } },
+        AppRuntime: { exportGlobal(name, handler) { ctx.window[name] = handler; }, recordWarning() {} },
+        Swal: { showValidationMessage(message) { validationMessages.push(message); } }
       },
-      appSwalFire: async (_title, _message, kind) => { alerts.push(kind); },
-      ensureMeetingPetitionerCreateButton_: () => null, meetingById: () => null,
-      meetingEnsurePetitionerOwner_: async () => ({ open: () => ctx.apiSavePetitionerRecord({ name: row.name }) }),
+    };
+    const kit = {
+      text: value => String(value ?? ''), esc: value => String(value ?? ''),
+      val: id => data[id] || '', byId: () => null, clearNode() {},
+      storeGet: (key, fallback) => cache.get(key) ?? fallback,
+      storeSet(key, value) { if (scenario === 'cache-failure') throw Error('fixture cache'); cache.set(key, value); },
+      apiRunner(method, payload, _owner, timeoutMs) {
+        writes.push({ method, payload, timeoutMs });
+        return new Promise((resolve, reject) => { settleWrite = { resolve, reject }; });
+      }
+    };
+    for (const script of scripts(html)) vm.runInNewContext(script, ctx);
+    ctx.window.renderPetitionerList = () => { throw Error('unmounted list rendered from meeting'); };
+    const meetingContext = {
+      __appIsFn: ctx.__appIsFn, __appObserve() {},
+      meetingRoot: {}, ensureMeetingPetitionerCreateButton_: () => null, meetingById: () => null,
+      meetingEnsurePetitionerOwner_: async () => ctx.window.AppPetitionerOwner,
       J: saved => saved.name, K: saved => saved.phone, X: () => [], T: () => '', Z: list => list.join(', '),
-      meetingText: value => String(value ?? ''), normalizeMeetingPhone: value => value,
+      meetingText: kit.text, normalizeMeetingPhone: kit.text,
       E: (id, value) => {
-        if (scenario === 'form-failure') throw new Error('fixture form');
+        if (scenario === 'form-failure') throw Error('fixture case form');
         if (id === 'meeting-petitioners') selected.push(value);
       },
       Ie() {}, Q: async () => [], _e() {}, oe: kind => alerts.push(kind)
     };
-    vm.runInNewContext(html.slice(saveStart, saveEnd) + meetingController.slice(formStart, formEnd), ctx);
-    const result = await ctx.meetingOpenAddPetitioner_();
+    vm.runInNewContext(meetingController.slice(formStart, formEnd), meetingContext);
+    const opening = meetingContext.meetingOpenAddPetitioner_();
+    await new Promise(setImmediate);
+    assert.ok(modal);
+    data['swal-pet-name'] = '  ';
+    assert.equal(modal.preConfirm(), false);
+    assert.equal(writes.length, 0);
+    data['swal-pet-name'] = fixture.name;
+    const submitted = modal.preConfirm();
+    assert.equal(modal.preConfirm(), submitted, 'rapid clicks share the same write');
+    assert.equal(modal.allowOutsideClick(), false);
+    await Promise.resolve();
     assert.equal(writes.length, 1);
     assert.equal(writes[0].method, 'apiSavePetitioner');
-    if (scenario === 'api-failure') {
-      assert.equal(result, false);
-      assert.deepEqual(alerts, ['error']);
-    } else {
-      assert.equal(result.petId, row.petId);
-      assert.deepEqual(selected, scenario === 'form-failure' ? [] : [row.name]);
-      assert.equal(alerts.includes('warning'), scenario !== 'success');
-      assert.ok(!alerts.includes('error'));
+    assert.equal(writes[0].timeoutMs, 120000, 'slow writes receive the configured write budget');
+    assert.equal(writes[0].payload.name, fixture.name);
+    assert.equal(writes[0].payload.phone, fixture.phone);
+    assert.equal(writes[0].payload.addressLine, data['swal-pet-address-line']);
+    assert.equal(writes[0].payload.petId, '');
+    if (scenario === 'validation') {
+      settleWrite.resolve({ ok: true, data: { ok: false, errorCode: 'VALIDATION_REJECTED', data: { petId: 'WRONG' } } });
+      assert.equal(await submitted, false);
+      assert.match(validationMessages.at(-1), /VALIDATION_REJECTED/);
+      assert.equal(data['swal-pet-name'], fixture.name);
+      assert.deepEqual(selected, []);
+      data['swal-pet-name'] += ' แก้ไข';
+      const corrected = modal.preConfirm();
+      await Promise.resolve();
+      assert.equal(writes.length, 2, 'an explicit validation rejection allows a corrected submission');
+      settleWrite.resolve({ ok: true, data: { id: fixture.petId, mode: 'create' } });
+      const saved = await corrected;
+      assert.equal(saved.petId, fixture.petId);
+      closeModal({ isConfirmed: true, value: saved });
+      assert.deepEqual(selected, []);
+      assert.equal((await opening).name, data['swal-pet-name']);
+      assert.deepEqual(selected, [data['swal-pet-name']]);
+      continue;
     }
+    if (scenario === 'timeout' || scenario === 'missing-id') {
+      if (scenario === 'timeout') settleWrite.reject(Object.assign(Error('network delay'), { code: 'CLOUD_RUN_HTTP_524', requestId: 'fixture-request' }));
+      else settleWrite.resolve({ ok: true, data: { name: fixture.name } });
+      assert.equal(await submitted, false);
+      assert.match(validationMessages.at(-1), /ตรวจรายการในฐานข้อมูลผู้ร้องเรียนก่อนเพิ่มซ้ำ/);
+      assert.equal(modal.preConfirm(), false);
+      assert.equal(writes.length, 1, 'uncertain writes are never replayed from the open modal');
+      closeModal({ isDismissed: true });
+      assert.equal(await opening, false);
+      assert.deepEqual(selected, []);
+      assert.deepEqual(alerts, []);
+      continue;
+    }
+    settleWrite.resolve({ ok: true, data: { data: { petId: fixture.petId, mode: 'create' } } });
+    const saved = await submitted;
+    assert.equal(saved.petId, fixture.petId);
+    closeModal({ isConfirmed: true, value: saved });
+    const result = await opening;
+    assert.equal(result.petId, fixture.petId);
+    assert.deepEqual(selected, scenario === 'form-failure' ? [] : [fixture.name]);
+    assert.equal(alerts.includes('warning'), scenario !== 'success');
+    assert.ok(!alerts.includes('error'));
   }
 });
 
