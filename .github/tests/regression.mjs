@@ -1882,17 +1882,108 @@ await okAsync('Case save explains matching summary and remark before sending a w
   assert.equal((await run('สรุป', 'หมายเหตุ', true)).notices[0].message, 'บันทึกข้อมูลไม่สำเร็จ');
 });
 
-await okAsync('Tracking remark reload preserves saved text and explicit clearing', async () => {
+await okAsync('Letter save writes once against the selected case and distinguishes uncertain and confirmed outcomes', async () => {
+  function section(start, end) {
+    const a = meetingController.indexOf(start), b = meetingController.indexOf(end, a);
+    assert.ok(a >= 0 && b > a, start);
+    return meetingController.slice(a, b);
+  }
+  const source = section('function meetingApiSaveOk_', 'function meetingContract_') +
+    section('function meetingSaveLetterSinglePath_', 'function meetingCommitSavedCaseState_') +
+    section('function meetingWarnConfirmedSaveUi_', '((window.meetingSharedSave =') +
+    section('window.meetingSharedSave =', '}),\n        (window.meetingSharedDelete') + '}';
+  const fixture = { caseId: 'FIX-CASE', caseNum: '42', letterId: 'FIX-LETTER' };
+  const likeRow = fields => ({ querySelector: selector => fields[selector] ? { value: fields[selector] } : null });
+  async function run(mode) {
+    const values = {
+      'meeting-caseId': mode === 'unsaved' ? '' : fixture.caseId,
+      'meeting-caseNum': fixture.caseNum,
+      'meeting-letterId': mode === 'create' ? '' : fixture.letterId,
+      'meeting-letterRemark': 'หมายเหตุทดสอบ',
+      'meeting-letterNo': 'ทดสอบ 01',
+    };
+    const writes = [], notices = [], refresh = [], observations = [], state = {};
+    const ctx = {
+      window: {}, meetingRoot: {}, B: () => state, G: update => Object.assign(state, update),
+      meetingById: () => null, re() {}, meetingResolveActiveSaveTarget: () => '#content-letter-tracking',
+      T: id => values[id] || '', E: (id, value) => { values[id] = value; },
+      A: row => String(row.caseNum || ''), L: value => value, P: () => '',
+      meetingText: value => String(value ?? ''),
+      document: { querySelectorAll: selector => selector.includes('extensions') ? [
+        likeRow({ '.extension-bookNo': 'ขยาย 1', '.extension-dueDate': '2026-12-22' }),
+      ] : [likeRow({ '.reply-bookNo': 'ตอบ 1', '.reply-subject': 'สรุปตอบกลับ' })] },
+      async callMeetingApi(method, payload) {
+        writes.push({ method, payload: structuredClone(payload) });
+        if (mode === 'reject') return { ok: false, errorCode: 'PRIMARY_KEY_CASE_ID_CONFLICT' };
+        if (mode === 'timeout') throw Object.assign(new Error('Fixture timeout'), { code: 'CLOUD_RUN_TIMEOUT' });
+        if (mode === 'missing-id') return { ok: true, data: { caseId: fixture.caseId } };
+        if (mode === 'wrong-id') return { ...fixture, letterId: 'FIX-OTHER-LETTER' };
+        if (mode === 'wrong-case') return { ...fixture, caseId: 'FIX-OTHER-CASE' };
+        if (mode === 'navigated') values['meeting-caseId'] = 'FIX-OTHER-CASE';
+        const saved = { ...fixture, row: { ...fixture, remark: payload.remark } };
+        return mode === 'create' ? { ok: true, data: saved } : saved;
+      },
+      meetingSaveSucceeded_(target, payload) {
+        assert.equal(values['meeting-letterId'], fixture.letterId);
+        assert.equal(target, '#content-letter-tracking');
+        if (mode === 'refresh-failure') throw new Error('Fixture refresh failure');
+        refresh.push(payload.__savedRow);
+        notices.push({ kind: 'success' });
+        return true;
+      },
+      meetingPublicErrorText_() {},
+      oe: (kind, message) => notices.push({ kind, message }),
+      __appObserve: (_err, topic) => observations.push(topic),
+    };
+    vm.runInNewContext(source, ctx);
+    const save = ctx.window.meetingSharedSave();
+    if (['create', 'edit', 'refresh-failure', 'navigated'].includes(mode)) assert.equal(await save, true);
+    else await assert.rejects(save);
+    assert.equal(state.isSaving, false);
+    assert.equal(writes.length, mode === 'unsaved' ? 0 : 1);
+    assert.equal(values['meeting-letterRemark'], 'หมายเหตุทดสอบ');
+    if (writes.length) {
+      assert.equal(writes[0].method, 'apiSaveLetter');
+      const { payload } = writes[0];
+      for (const field of ['caseNum', 'caseNo', 'runningNo', 'ลำดับเรื่อง']) assert.equal(payload[field], '42');
+      assert.equal(payload.caseId, fixture.caseId);
+      assert.equal(payload.letterId, mode === 'create' ? '' : fixture.letterId);
+      assert.equal(payload.remark, 'หมายเหตุทดสอบ');
+      assert.equal(payload.extensions[0].newDueDate, '2026-12-22');
+      assert.equal(payload.replies[0].summary, 'สรุปตอบกลับ');
+    }
+    return { notices, refresh, observations };
+  }
+  for (const mode of ['create', 'edit']) {
+    const result = await run(mode);
+    assert.deepEqual(result.notices, [{ kind: 'success' }]);
+    assert.equal(result.refresh[0].remark, 'หมายเหตุทดสอบ');
+  }
+  const failedRefresh = await run('refresh-failure');
+  assert.equal(failedRefresh.notices[0].kind, 'warning');
+  assert.deepEqual(failedRefresh.observations, ['meeting.letterSave.postSaveUi']);
+  assert.equal((await run('navigated')).refresh.length, 0);
+  assert.match((await run('unsaved')).notices[0].message, /เลือกเรื่องพิจารณา/);
+  assert.match((await run('reject')).notices[0].message, /ตรวจลำดับเรื่อง/);
+  for (const mode of ['timeout', 'missing-id', 'wrong-id', 'wrong-case']) {
+    const result = await run(mode);
+    assert.equal(result.refresh.length, 0);
+    assert.equal(result.notices[0].kind, 'error');
+    assert.match(result.notices[0].message, /ยังยืนยันผลบันทึก/);
+  }
+});
+
+await okAsync('Tracking remark reload preserves saved text, explicit clearing, and the selected case', async () => {
   const start = meetingController.indexOf('window.meetingEditLetter =');
   const end = meetingController.indexOf('}),\n        (window.meetingDeleteLetterSinglePath', start);
   const remarkStart = meetingController.indexOf('function meetingLetterRemark_(');
   const renderEnd = meetingController.indexOf('function Be(input)', remarkStart);
-  const values = {}, calls = [], notices = [];
+  const values = { 'meeting-caseId': 'FIXTURE-CASE', 'meeting-caseNum': '42' }, calls = [], notices = [];
   let response, rendered;
-  const row = { letterId: 'FIXTURE-LETTER', letterNo: 'TEST-1', subject: 'หัวข้อ', replies: [{ date: '2026-11-26' }] };
+  const row = { letterId: 'FIXTURE-LETTER', caseId: 'LEGACY-CASE', caseNum: '42', letterNo: 'TEST-1', subject: 'หัวข้อ', replies: [{ date: '2026-11-26' }] };
   const ctx = {
-    window: {}, meetingRoot: {}, T: () => '', E: (id, value) => { values[id] = value; },
-    A: () => '', M() {}, q() {}, meetingById: () => null,
+    window: {}, meetingRoot: {}, T: id => values[id] || '', E: (id, value) => { values[id] = value; },
+    A: value => String(value.caseNum || ''), M() {}, q() {}, meetingById: () => null,
     meetingText: value => String(value ?? ''), KeMeetingHistoryDate: value => value,
     meetingSetHtml: (_id, html) => { rendered = html; }, meetingEscapeHtml: value => String(value).replace(/</g, '&lt;'),
     meetingRelatedState: { letters: [row] }, __appObserve() {},
@@ -1905,6 +1996,8 @@ await okAsync('Tracking remark reload preserves saved text and explicit clearing
   assert.equal(calls[0].method, 'apiGetLetters');
   assert.equal(calls[0].payload.forceFresh, true);
   assert.equal(values['meeting-letterRemark'], 'ข้อความใหม่ <ตัวอย่าง>');
+  assert.equal(values['meeting-caseId'], 'FIXTURE-CASE');
+  assert.equal(values['meeting-caseNum'], '42');
   ctx.qe(response);
   assert.match(rendered, /หมายเหตุ: ข้อความใหม่ &lt;ตัวอย่าง>/);
   assert.equal([...rendered.matchAll(/<td\b/g)].length, 8);
@@ -1917,7 +2010,12 @@ await okAsync('Tracking remark reload preserves saved text and explicit clearing
   assert.equal(await ctx.window.meetingEditLetter(row.letterId), false);
   assert.equal(values['meeting-letterId'], row.letterId);
   assert.equal(values['meeting-letterRemark'], '');
-  assert.deepEqual(notices.map(({ kind }) => kind), ['warning']);
+  ctx.meetingRelatedState.letters = [{ ...row, caseNum: '43', remark: 'หมายเหตุผิดเรื่อง' }];
+  response = ctx.meetingRelatedState.letters;
+  assert.equal(await ctx.window.meetingEditLetter(row.letterId), false);
+  assert.equal(values['meeting-caseNum'], '42');
+  assert.equal(values['meeting-letterRemark'], '');
+  assert.deepEqual(notices.map(({ kind }) => kind), ['warning', 'warning']);
 });
 
 await okAsync('Petitioner modal attaches only confirmed saves and preserves entries on failure', async () => {
