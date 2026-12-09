@@ -105,7 +105,10 @@
           payload = payload && "object" == typeof payload ? Object.assign({}, payload) : {};
           payload.__authTransportOwner = "AppApiMiddlewarePipeline";
           payload.actionMethod || (payload.actionMethod = method);
-          return meetingKit.apiRunner(method, payload, "Scripts_Page_Meeting", 45e3);
+          var timeout = "apiSaveLetter" === method
+            ? Number((meetingRoot.APP_RUNTIME_CONFIG || {}).WRITE_REQUEST_TIMEOUT_MS) || 12e4
+            : 45e3;
+          return meetingKit.apiRunner(method, payload, "Scripts_Page_Meeting", timeout);
         },
         meetingStore = meetingRoot.AppStore,
         meetingStoreGet = meetingKit.storeGet,
@@ -1115,10 +1118,13 @@
               }
               return !1;
             }
-            var rowCaseNum = A(row || {}),
-              rowCaseId = meetingText(row.caseId || row.caseID || row.case_id || "").trim();
-            rowCaseNum && E("meeting-caseNum", rowCaseNum);
-            rowCaseId && E("meeting-caseId", rowCaseId);
+            var rowCaseNum = A(row),
+              selectedCaseNum = A({ caseNum: T("meeting-caseNum") });
+            if (rowCaseNum && selectedCaseNum && rowCaseNum !== selectedCaseNum) {
+              oe("warning", "หนังสือติดตามมติไม่ตรงกับเรื่องที่เลือก กรุณาโหลดรายการของเรื่องนี้ใหม่");
+              return !1;
+            }
+            // The selected case owns the identity; a legacy letter may carry an old caseId.
             (E("meeting-letterId", row.letterId || id || ""),
               E("meeting-letterNo", row.letterNo || row.bookNo || ""),
               M("meeting-letterDate", row.letterDate || ""),
@@ -2149,14 +2155,18 @@
         return meetingRememberSaveTarget_("#content-case-data");
       }
       function meetingApiSaveOk_(res, label) {
-        if (res && "object" == typeof res && !1 === res.ok)
-          throw new Error(
+        if (res && "object" == typeof res && !1 === res.ok) {
+          var error = new Error(
             res.msg ||
               res.message ||
               res.error ||
               label ||
               "บันทึกข้อมูลไม่สำเร็จ",
           );
+          error.code = res.errorCode || res.code || (res.data && res.data.errorCode);
+          error.requestId = res.requestId || (res.meta && res.meta.requestId);
+          throw error;
+        }
         return res;
       }
       function meetingSaveData_(res) {
@@ -2523,6 +2533,12 @@
         });
       }
       function meetingSaveLetterSinglePath_() {
+        var caseId = meetingText(T("meeting-caseId")).trim(),
+          selectedCaseNum = A({ caseNum: T("meeting-caseNum") });
+        if (!caseId || !selectedCaseNum)
+          return Promise.reject(Object.assign(new Error(
+            "กรุณาเลือกเรื่องพิจารณาที่บันทึกแล้วก่อนบันทึกหนังสือติดตามมติ",
+          ), { code: "LETTER_CASE_REQUIRED" }));
         var replyRows, extensionRows, extensions;
         extensions =
           ((extensionRows = document.querySelectorAll(
@@ -2566,12 +2582,9 @@
         extensions.forEach(function (item) {
           item && item.dueDate && (lastExtendDate = item.dueDate);
         });
-        var selectedCaseNum =
-          normalizeMeetingManualNo(T("meeting-caseNum")) ||
-          A({ caseNum: T("meeting-caseNum") });
         var payload = {
           letterId: T("meeting-letterId"),
-          caseId: T("meeting-caseId"),
+          caseId: caseId,
           caseNum: selectedCaseNum,
           caseNo: selectedCaseNum,
           runningNo: selectedCaseNum,
@@ -2620,41 +2633,54 @@
                 return item.date || item.bookNo || item.title || item.subject;
               })),
         };
-        return He()
-          .then(function (caseId) {
-            payload.caseId = payload.caseId || caseId;
-            var resolvedCaseNum = A(payload) || A({ caseNum: T("meeting-caseNum") });
-            if (!resolvedCaseNum)
-              throw new Error("ไม่พบลำดับเรื่องสำหรับหนังสือติดตาม");
-            payload.caseNum = resolvedCaseNum;
-            payload.caseNo = resolvedCaseNum;
-            payload.runningNo = resolvedCaseNum;
-            payload["ลำดับเรื่อง"] = resolvedCaseNum;
-            return callMeetingApi("apiSaveLetter", payload);
-          })
+        return callMeetingApi("apiSaveLetter", payload)
           .then(function (res) {
             meetingApiSaveOk_(res, "apiSaveLetter");
-            var data = meetingSaveData_(res) || {};
-            payload.letterId =
-              data.letterId || data.id || payload.letterId || "";
-            payload.caseId =
-              data.caseId || payload.caseId || T("meeting-caseId") || "";
-            payload.forceFresh = !0;
-            payload.forceRefresh = !0;
-            payload.noCache = !0;
-            payload.bypassCache = !0;
-            payload.cacheTtlSeconds = 0;
-            payload.__afterLetterSaveRefreshOwner =
-              "meeting-letter-save-refresh-r330";
-            payload.__savedRow =
-              data.row || data.letter || data.savedRow || null;
-            payload.letterId && E("meeting-letterId", payload.letterId);
-            return meetingSaveSucceeded_(
-              "#content-letter-tracking",
-              payload,
-              "บันทึกหนังสือติดตามมติสำเร็จแล้ว",
-            );
+            var data = meetingApiSaveOk_(meetingSaveData_(res), "apiSaveLetter"),
+              savedId = meetingText(data.letterId || "").trim(),
+              savedCaseNum = A(data),
+              notice = "บันทึกหนังสือติดตามมติสำเร็จแล้ว";
+            if (
+              !savedId ||
+              meetingText(data.caseId).trim() !== payload.caseId ||
+              (savedCaseNum && savedCaseNum !== payload.caseNum) ||
+              (payload.letterId && payload.letterId !== savedId)
+            )
+              throw Object.assign(new Error("ไม่พบผลยืนยันการบันทึกหนังสือติดตามมติ"), {
+                code: "LETTER_SAVE_UNCONFIRMED",
+              });
+            return Promise.resolve().then(function () {
+              if (
+                T("meeting-caseId") !== payload.caseId ||
+                A({ caseNum: T("meeting-caseNum") }) !== payload.caseNum ||
+                T("meeting-letterId") !== payload.letterId
+              ) {
+                oe("success", notice);
+                return !0;
+              }
+              E("meeting-letterId", savedId);
+              return meetingSaveSucceeded_("#content-letter-tracking", Object.assign(payload, {
+                letterId: savedId,
+                __savedRow: data.row || data.letter || data.savedRow || null,
+              }), notice);
+            }).catch(function (postSaveError) {
+              return meetingWarnConfirmedSaveUi_(postSaveError, "meeting.letterSave",
+                "บันทึกหนังสือติดตามมติแล้ว แต่แสดงผลหลังบันทึกไม่สมบูรณ์ กรุณาตรวจรายการก่อนกดบันทึกอีกครั้ง");
+            });
           });
+      }
+      function meetingLetterSaveNotice_(err) {
+        var code = meetingText(err && (err.code || err.errorCode)).trim();
+        if (code === "LETTER_CASE_REQUIRED" || code === "VALIDATION_MISSING_CASE_ID")
+          return "กรุณาเลือกเรื่องพิจารณาที่บันทึกแล้วก่อนบันทึกหนังสือติดตามมติ";
+        if (/^PRIMARY_KEY_(?:CASE_ID_CONFLICT|CANONICAL_CASE_NOT_FOUND|SEQUENCE_(?:REQUIRED|CONFLICT|NOT_FOUND|AMBIGUOUS))$/.test(code))
+          return "ตรวจสอบเรื่องพิจารณาที่เลือกไม่ได้ กรุณาตรวจลำดับเรื่องและเปิดเรื่องใหม่ก่อนบันทึก";
+        if (
+          /^(?:LETTER_SAVE_UNCONFIRMED|CLOUD_RUN_(?:TIMEOUT|HTTP_5\d\d|BAD_JSON|FETCH_FAILED)|GAS_(?:UPSTREAM_TIMEOUT|RESPONSE_CONTRACT_MISMATCH)|NETWORK_EDGE_UNREACHABLE|REQUEST_TIMEOUT|API_TIMEOUT)$/.test(code) ||
+          Number(err && err.httpStatus) >= 500
+        )
+          return "ยังยืนยันผลบันทึกหนังสือติดตามมติไม่ได้ กรุณาตรวจรายการก่อนกดบันทึกอีกครั้ง";
+        return "บันทึกหนังสือติดตามมติไม่สำเร็จ";
       }
       function meetingCommitSavedCaseState_(saved, payload) {
         saved = saved && "object" == typeof saved ? saved : {};
@@ -2748,17 +2774,21 @@
             "บันทึกข้อมูลเรื่องพิจารณาสำเร็จแล้ว",
           );
           }).catch(function (postSaveError) {
-            try {
-              __appObserve(postSaveError, "meeting.caseSave.postSaveUi");
-            } catch (_observeError) { /* Keep the confirmed API outcome. */ }
-            try {
-              oe("warning", "บันทึกข้อมูลเรื่องพิจารณาแล้ว แต่แสดงผลหลังบันทึกไม่สมบูรณ์ กรุณาโหลดข้อมูลใหม่โดยไม่กดบันทึกซ้ำ");
-            } catch (noticeError) {
-              try { __appObserve(noticeError, "meeting.caseSave.postSaveNotice"); } catch (_noticeObserveError) { /* Keep the confirmed API outcome. */ }
-            }
-            return !0;
+            return meetingWarnConfirmedSaveUi_(postSaveError, "meeting.caseSave",
+              "บันทึกข้อมูลเรื่องพิจารณาแล้ว แต่แสดงผลหลังบันทึกไม่สมบูรณ์ กรุณาโหลดข้อมูลใหม่โดยไม่กดบันทึกซ้ำ");
           });
         });
+      }
+      function meetingWarnConfirmedSaveUi_(error, owner, warning) {
+        try {
+          __appObserve(error, owner + ".postSaveUi");
+        } catch (_observeError) { /* Keep the confirmed API outcome. */ }
+        try {
+          oe("warning", warning);
+        } catch (noticeError) {
+          try { __appObserve(noticeError, owner + ".postSaveNotice"); } catch (_noticeObserveError) { /* Keep the confirmed API outcome. */ }
+        }
+        return !0;
       }
       ((window.meetingSharedSave = function (ev) {
         try {
@@ -2811,10 +2841,11 @@
           window.__meetingSharedSaveInFlight = !1;
           G({ isSaving: !1 });
           re(btn, !1, "บันทึกข้อมูล", "fas fa-floppy-disk");
-          var notice = "#content-case-data" === target && err &&
-            err.code === "CASE_SUMMARY_EQUALS_REMARK"
-            ? meetingDistinctSummaryError_
-            : "บันทึกข้อมูลไม่สำเร็จ";
+          var notice = "#content-letter-tracking" === target
+            ? meetingLetterSaveNotice_(err)
+            : "#content-case-data" === target && err && err.code === "CASE_SUMMARY_EQUALS_REMARK"
+              ? meetingDistinctSummaryError_
+              : "บันทึกข้อมูลไม่สำเร็จ";
           meetingPublicErrorText_(err, notice);
           oe("error", notice);
           throw err;
@@ -6498,49 +6529,6 @@
       ext && meetingClearElement(ext);
       var t = meetingById("meeting-replies-list");
       return (t && meetingClearElement(t), meetingRoot.meetingToggleReplySection(), Ie(), je(document), !0);
-    }
-    function He() {
-      var caseId = T("meeting-caseId") || F(),
-        caseNum = A({ caseNum: T("meeting-caseNum") });
-      if (caseId && !caseNum) {
-        var matched = (H() || []).find(function (row) {
-          return meetingText((row && (row.caseId || row.id)) || "").trim() === meetingText(caseId).trim();
-        });
-        caseNum = A(matched || {});
-        caseNum && E("meeting-caseNum", caseNum);
-      }
-      if (caseId && caseNum) return Promise.resolve(String(caseId));
-      if (caseId && !caseNum)
-        return Promise.reject(
-          new Error("ไม่พบลำดับเรื่องของเรื่องที่เลือก กรุณาเลือกเรื่องใหม่ก่อนบันทึกหนังสือติดตาม"),
-        );
-      var t = Ge();
-      caseNum = A(t || {});
-      if (!caseNum)
-        return Promise.reject(
-          new Error("กรุณาระบุลำดับเรื่องก่อนบันทึกหนังสือติดตาม"),
-        );
-      return (
-        (t.token = meetingStoreGet("auth.token", "")),
-        callMeetingApi("apiSaveCase", t).then(function (e) {
-          var n = e && e.data && "object" == typeof e.data ? e.data : e;
-          if (!n || !n.caseId) throw new Error("กรุณาบันทึกข้อมูลเรื่องก่อน");
-          var savedCaseNum = A(n || {}) || caseNum;
-          if (!savedCaseNum)
-            throw new Error("ระบบบันทึกเรื่องแล้วแต่ไม่พบลำดับเรื่อง กรุณาตรวจสอบข้อมูลหลัก");
-          return (
-            E("meeting-caseId", n.caseId),
-            E("meeting-caseNum", savedCaseNum),
-            V(n.caseId),
-            Te({
-              caseId: n.caseId,
-              caseNum: savedCaseNum,
-              title: n.title || t.title,
-            }),
-            String(n.caseId)
-          );
-        })
-      );
     }
     function meetingIsCommissionerProposerCategory_() {
       return meetingText(T("meeting-cat") || "").trim() === "กรรมาธิการเสนอญัตติ";
