@@ -1966,6 +1966,41 @@ await okAsync('Petitioner write retains its confirmed ID and attaches to the cas
   }
 });
 
+await okAsync('Tracking reads past the first page and prints only matching complete results', async () => {
+  const source=file('frontend/static-partials/Scripts_Page_ReportTrack__reporttrack-common.html');
+  const helper=source.slice(source.indexOf('      function trackSearchKey'),source.indexOf('      function applyTrackData_'));
+  const print=source.slice(source.indexOf('(root.printTrack ='),source.indexOf('(root.AppReportTrack.exportToExcel'));
+  const base=Array.from({length:30},(_,i)=>({caseNum:String(i+100),agency:'Other'}));
+  base.push({caseNum:'48',agency:'Agency A'},{caseNum:'๔๘',agency:'Agency B'},{caseNum:'148',agency:'Agency A'});
+  const calls=[], printed=[], notices=[];
+  let partial=false;
+  const api=async(method,p)=>{
+    calls.push(p.page);
+    assert.equal(method,'apiGetTracking');
+    assert.equal(p.limit,25);
+    assert.equal(p.serverPaged,true);
+    return {page:p.page,limit:25,totalRecords:base.length,rows:base.slice((p.page-1)*25,p.page*25),partial:partial&&p.page===2};
+  };
+  const nodes={'track-filter-case-number':{value:'๔๘'},'track-filter-agency':{value:'agency a'}};
+  const app={};
+  const load=new Function('api','unwrap','rowsFrom','applyTrackFilterRows','normalizeTrack','clean','byId','root','trackState','tableHtmlFromAoa','trackAoa','esc','printOfficial','notify',
+    helper+print.replace(/,\s*$/,';')+'return loadTrackCompleteRows_;')(
+    api,x=>x,x=>x.rows,x=>x,x=>x,x=>String(x??'').trim(),id=>nodes[id],app,{filter:'all'},
+    rows=>JSON.stringify(rows),x=>x,x=>x,html=>printed.push(html),(...args)=>notices.push(args));
+  assert.deepEqual(await load({filterType:'all'},{caseNum:'48',agency:''}),base.slice(30,32));
+  assert.deepEqual(calls,[1,2]);
+  assert.deepEqual(await load({filterType:'all'},{caseNum:'',agency:'Agency A'}),[base[30],base[32]]);
+  await app.printTrack();
+  assert.equal(printed.length,1);
+  assert.ok(printed[0].includes(JSON.stringify([base[30]])));
+  assert.ok(printed[0].includes('ลำดับเรื่อง: ๔๘'));
+  assert.ok(!printed[0].includes('Agency B'));
+  partial=true;
+  await app.printTrack();
+  assert.equal(printed.length,1);
+  assert.equal(notices[0][0],'พิมพ์รายงานไม่สำเร็จ');
+});
+
 await okAsync('Tracking detail and print keep remarks without mixing them with replies', async () => {
   const shared = file('frontend/static-partials/Scripts_Page_ReportTrack__reporttrack-common.html');
   const detailStart = shared.indexOf('function mergeLetterDetailRow(');

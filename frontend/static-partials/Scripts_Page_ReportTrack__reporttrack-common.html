@@ -4,7 +4,7 @@
 <script id="report-track-page-runtime-owner-p3" data-app-fragment="reporttrack-common">
   !(function (root) {
     "use strict";
-    var REPORT_TRACK_READY_TOKEN = "report-track-production-r9-tracking-filter";
+    var REPORT_TRACK_READY_TOKEN = "report-track-production-r10-paged-filter-print";
     if (root.__REPORT_TRACK_READY__ !== REPORT_TRACK_READY_TOKEN) {
       try {
         root.AppEvents && __appIsFn(root.AppEvents.disposePage) && root.AppEvents.disposePage("reportTrack");
@@ -785,6 +785,45 @@
           return String(digit.charCodeAt(0) - 3664);
         }).toLowerCase();
       }
+      function trackCriteria() {
+        return {
+          caseNum: clean((byId("track-filter-case-number") || {}).value || ""),
+          agency: clean((byId("track-filter-agency") || {}).value || ""),
+        };
+      }
+      function loadTrackCompleteRows_(payload, criteria, isCurrent) {
+        var rows = [], expectedTotal, pageSize;
+        var caseKey = trackSearchKey(criteria.caseNum),
+          agencyKey = trackSearchKey(criteria.agency);
+        function readPage(page) {
+          if (isCurrent && !isCurrent()) throw { stale: !0 };
+          return api("apiGetTracking", Object.assign({}, payload, {
+            page: page, limit: 25, serverPaged: !0
+          })).then(function (res) {
+            if (isCurrent && !isCurrent()) throw { stale: !0 };
+            var data = unwrap(res), batch = rowsFrom(data),
+              rawTotal = data.totalRecords == null ? data.total : data.totalRecords,
+              total = rawTotal == null || rawTotal === "" ? NaN : Number(rawTotal),
+              limit = Number(data.limit || data.pageSize);
+            if (data.partial === !0 || data.authoritative === !1 ||
+                Number(data.page) !== page || !Number.isSafeInteger(total) || total < 0 ||
+                !Number.isSafeInteger(limit) || limit < 1 || limit > 25 ||
+                (page > 1 && (total !== expectedTotal || limit !== pageSize)) ||
+                batch.length !== Math.min(limit, Math.max(0, total - (page - 1) * limit)))
+              throw new Error("ข้อมูลติดตามหนังสือไม่ครบ กรุณาลองใหม่อีกครั้ง");
+            expectedTotal = total;
+            pageSize = limit;
+            rows = rows.concat(batch);
+            if (rows.length < total) return readPage(page + 1);
+            return applyTrackFilterRows(rows, payload.filterType).filter(function (row) {
+              var dto = normalizeTrack(row, 0);
+              return (!caseKey || trackSearchKey(dto.caseNum) === caseKey) &&
+                (!agencyKey || trackSearchKey(dto.agency).indexOf(agencyKey) !== -1);
+            });
+          });
+        }
+        return readPage(1);
+      }
       function applyTrackData_(data) {
         data = data && "object" == typeof data ? data : {};
         var rows = rowsFrom(data);
@@ -872,9 +911,8 @@
           requestedPage = trackState.page,
           tbody = byId("track-tbody"),
           trackPayload;
-        var caseNumber = trackSearchKey((byId("track-filter-case-number") || {}).value || ""),
-          agency = trackSearchKey((byId("track-filter-agency") || {}).value || ""),
-          hasSearch = !!(caseNumber || agency);
+        var criteria = trackCriteria(),
+          hasSearch = !!(criteria.caseNum || criteria.agency);
         if (hasSearch || trackState.hasSearch) requestedPage = trackState.page = 1;
         trackState.hasSearch = hasSearch;
         trackState.requestSeq = requestSeq;
@@ -895,10 +933,19 @@
             requestSeq: requestSeq,
             source: options.source || (options.forceFresh === !0 || options.forceRefresh === !0 ? "track-page-filter-force-fresh-r9" : "track-page-status-filter-cache-first-current"),
           };
-        if (hasSearch) Object.assign(trackPayload, {
-          limit: 5000, pageSize: 5000, maxRows: 5000,
-          noPage: !0, fullList: !0, serverPaged: !1
-        });
+        function loadSearch() {
+          var payload = Object.assign({}, trackPayload, { source: "track-search-all-pages" });
+          delete payload.latestOnly;
+          delete payload.suppressStale;
+          delete payload.requestLane;
+          delete payload.requestSeq;
+          return loadTrackCompleteRows_(payload, criteria, function () {
+            return requestSeq === trackState.requestSeq;
+          }).then(function (rows) {
+            return { rows: rows, totalRecords: rows.length, page: 1,
+              limit: trackState.pageSize, serverPaged: !1, filterType: requestedFilter };
+          });
+        }
         return (
           tbody &&
             (tbody.setAttribute("aria-busy", "true"),
@@ -911,7 +958,7 @@
                 TRACK_HEADERS.length +
                 '" class="text-center text-muted p-4 app-table-loading-state"><span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>กำลังโหลดข้อมูล กรุณารอสักครู่</td></tr>',
             )),
-          api("apiGetTracking", trackPayload)
+          (hasSearch ? loadSearch() : api("apiGetTracking", trackPayload)
             .then(function (res) {
               if (requestSeq !== trackState.requestSeq) throw { stale: !0 };
               var data = unwrap(res),
@@ -941,22 +988,10 @@
                 if (rows.length) return data;
                 throw primaryErr;
               });
-            })
+            }))
             .then(function (data) {
               if (requestSeq !== trackState.requestSeq) throw { stale: !0 };
               trackState.renderedRequestSeq = requestSeq;
-              if (hasSearch) {
-                var fullRows = rowsFrom(data);
-                if (Number(data.totalRecords || data.total || 0) > fullRows.length)
-                  throw new Error("ข้อมูลติดตามหนังสือไม่ครบ จึงไม่สามารถกรองได้");
-                var matches = fullRows.filter(function (row) {
-                  var dto = normalizeTrack(row, 0);
-                  return (!caseNumber || trackSearchKey(dto.caseNum) === caseNumber) &&
-                    (!agency || trackSearchKey(dto.agency).indexOf(agency) !== -1);
-                });
-                data = { rows: matches, page: 1, limit: trackState.pageSize,
-                  serverPaged: !1, filterType: requestedFilter };
-              }
               return applyTrackData_(data);
             })
             .catch(function (err) {
@@ -1022,60 +1057,26 @@
           return exportTrackCsv();
         }),
         (root.printTrack = function () {
-          function ensureTrackRowsForPrint() {
-            var local = arr(trackState.rows).slice(),
-              total = Math.max(
-                local.length,
-                Number(trackState.total || 0) || 0,
-              );
-            if (!trackState.serverPaged || local.length >= total)
-              return Promise.resolve(local);
-            var limit = Math.max(100, Math.min(5000, total || 5000));
-            return api("apiGetTracking", {
-              filterType: trackState.filter || "all",
-              page: 1,
-              limit: limit,
-              pageSize: limit,
-              maxRows: limit,
-              noPage: !0,
-              fullList: !0,
-              serverPaged: !1,              sortBy: "dueDate",
-              sortDir: "asc",
-              forceFresh: !1,
-              noCache: !1,
-              bypassCache: !1,
-              cacheTtlSeconds: 0,
-              source: "track-print-all-pages",
-            })
-              .then(function (res) {
-                var rows = applyTrackFilterRows(
-                  rowsFrom(unwrap(res)),
-                  trackState.filter || "all",
-                );
-                return rows.length ? rows : local;
-              })
-              .catch(function (err) {
-                return (
-                  warn("reportTrack.printTrack.allRows", err, {
-                    total: total,
-                    loaded: local.length,
-                  }),
-                  local
-                );
-              });
-          }
-          return ensureTrackRowsForPrint().then(function (rows) {
+          var criteria = trackCriteria();
+          return loadTrackCompleteRows_({
+            filterType: trackState.filter || "all",
+            sortBy: "dueDate", sortDir: "asc", source: "track-print-all-pages"
+          }, criteria).then(function (rows) {
             if (!rows.length)
               return notify(
                 "ไม่พบข้อมูล",
-                "กรุณาโหลดข้อมูลติดตามหนังสือก่อนพิมพ์",
+                "ไม่พบรายการที่ตรงกับเงื่อนไขสำหรับพิมพ์",
                 "warning",
               );
             var html =
               '<div class="report-shell">' +
+              (criteria.caseNum ? "<p>ลำดับเรื่อง: " + esc(criteria.caseNum) + "</p>" : "") +
+              (criteria.agency ? "<p>หน่วยงาน: " + esc(criteria.agency) + "</p>" : "") +
               tableHtmlFromAoa(trackAoa(rows), !1) +
               "</div>";
             return printOfficial(html, "รายงานการติดตามหนังสือ", !0);
+          }).catch(function (err) {
+            return notify("พิมพ์รายงานไม่สำเร็จ", String((err && err.message) || err), "error");
           });
         }),
         (root.AppReportTrack.exportToExcel = function (ctx, name) {
